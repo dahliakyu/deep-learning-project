@@ -185,12 +185,14 @@ class Case:
         return columns(np.concatenate([xy, rng.uniform(*trange, (n, 1))], 1), device)
 
 
-def loss_fn(model, cases, batches):
+def loss_fn(model, cases, batches, l2_weight, inlet_u, inlet_v, outlet_p):
     """Original: MSE(u, v) + MSE(f, g) at the data points.
-    Geometry model adds: MSE(f, g) at fluid points and u = v = 0 inside the object."""
+    Geometry model adds: MSE(f, g) at fluid points and u = v = 0 inside the object.
+    Inlet/outlet conditions are applied to every case. L2 weight regularization is
+    applied to trainable parameters."""
     loss = 0.0
     mse = lambda a: a.pow(2).mean()
-    for case, (col, bc) in zip(cases, batches):
+    for case, (col, bc, boundary) in zip(cases, batches):
         z = model.encode(case.geom)
         if case.data is not None:
             (x, y, t), (u_d, v_d) = case.data
@@ -200,7 +202,21 @@ def loss_fn(model, cases, batches):
             _, _, f, g = residuals(model, *col, z)
             u, v, _ = model(*bc, z)
             loss = loss + mse(f) + mse(g) + mse(u) + mse(v)
-    return loss / len(cases)
+        if boundary is not None:
+            inlet_x, inlet_y, inlet_t, outlet_x, outlet_y, outlet_t = boundary
+            u_in, v_in, _ = model(inlet_x, inlet_y, inlet_t, z)
+            u_out, v_out, p_out = model(outlet_x, outlet_y, outlet_t, z)
+            loss = (
+                loss
+                + mse(u_in - inlet_u)
+                + mse(v_in - inlet_v)
+                + mse(grad(u_out, outlet_x))
+                + mse(grad(v_out, outlet_x))
+                + mse(p_out - outlet_p)
+            )
+    loss = loss / len(cases)
+    l2_loss = sum(p.pow(2).sum() for p in model.parameters() if p.requires_grad)
+    return loss + l2_weight * l2_loss
 
 
 # ---------------------------------------------------------------- commands
@@ -236,14 +252,26 @@ def train(args, device):
         f"{args.model}: {sum(p.numel() for p in params)} trainable parameters, {device}"
     )
 
+    def boundary_points(n):
+        y = rng.uniform(lb[1], ub[1], (n, 1))
+        t = rng.uniform(trange[0], trange[1], (n, 1))
+        inlet = np.concatenate([np.full((n, 1), lb[0]), y, t], 1)
+        outlet = np.concatenate([np.full((n, 1), ub[0]), y, t], 1)
+        return (
+            *columns(inlet, device),
+            *columns(outlet, device),
+        )
+
     def draw():
-        """Fresh fluid and object points for each case (geometry model only)."""
+        """Fresh fluid/object and inlet/outlet points for each case."""
+        boundary = boundary_points(args.n_boundary)
         if not conditioned:
-            return [(None, None)]
+            return [(None, None, boundary)]
         return [
             (
                 c.sample(c.fluid, args.n_col, trange, rng, device),
                 c.sample(c.solid, args.n_bc, trange, rng, device),
+                boundary,
             )
             for c in cases
         ]
@@ -257,6 +285,9 @@ def train(args, device):
                 "ub": ub,
                 "geometry": args.geometry,
                 "cases": specs,
+                "inlet_u": args.inlet_u,
+                "inlet_v": args.inlet_v,
+                "outlet_pressure": args.outlet_pressure,
             },
             args.ckpt,
         )
@@ -271,7 +302,15 @@ def train(args, device):
     opt = torch.optim.Adam(params, lr=1e-3)
     for it in range(args.adam):
         opt.zero_grad()
-        loss = loss_fn(model, cases, draw())
+        loss = loss_fn(
+            model,
+            cases,
+            draw(),
+            args.l2,
+            args.inlet_u,
+            args.inlet_v,
+            args.outlet_pressure,
+        )
         loss.backward()
         opt.step()
         if it % args.log_every == 0:
@@ -291,7 +330,15 @@ def train(args, device):
 
         def closure():
             opt.zero_grad()
-            loss = loss_fn(model, cases, batches)
+            loss = loss_fn(
+                model,
+                cases,
+                batches,
+                args.l2,
+                args.inlet_u,
+                args.inlet_v,
+                args.outlet_pressure,
+            )
             loss.backward()
             if count[0] % args.log_every == 0:
                 report(f"lbfgs {count[0]:5d}", loss.item())
@@ -410,6 +457,16 @@ def main():
     ap.add_argument("--n-col", type=int, default=2000, help="fluid points (geometry)")
     ap.add_argument("--n-bc", type=int, default=500, help="object points (geometry)")
     ap.add_argument("--fix-lambda", action="store_true")
+    ap.add_argument(
+        "--l2",
+        type=float,
+        default=1e-6,
+        help="L2 penalty coefficient for trainable parameters",
+    )
+    ap.add_argument("--n-boundary", type=int, default=500)
+    ap.add_argument("--inlet-u", type=float, default=1.0)
+    ap.add_argument("--inlet-v", type=float, default=0.0)
+    ap.add_argument("--outlet-pressure", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=1234)
     ap.add_argument("--log-every", type=int, default=500)
     ap.add_argument("--shape", default="circle", help="object for predict")
