@@ -35,11 +35,14 @@ def visualize_dataset(
         meta = json.load(f)
 
     nt, _, ny, nx = u.shape
-    # T_c,lattice = D/U0 LB steps, and T_c,physical = 1 second.
-    seconds_per_lb_step = T_C_PHYSICAL * float(meta["U0"]) / float(meta["D"])
-    snapshot_dt = float(meta["snapshot_interval"]) * seconds_per_lb_step
-    # The NPZ starts at saturation_step, so use its first snapshot as t = 0.
-    snapshot_times = np.arange(nt, dtype=float) * snapshot_dt
+    # Use the same fixed convective coordinate as training.  The NPZ starts
+    # at saturation_step, so this time is relative to its first snapshot.
+    convective_dt = (
+        float(meta["snapshot_interval"]) * float(meta["U0"]) / float(meta["D"])
+    )
+    snapshot_times = (
+        np.arange(nt, dtype=float) * convective_dt * T_C_PHYSICAL
+    )
 
     if start < 0 or stop <= start:
         raise ValueError("Expected 0 <= start < stop, with times in seconds")

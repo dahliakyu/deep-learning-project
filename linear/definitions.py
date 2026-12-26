@@ -43,12 +43,8 @@ class PINN(nn.Module):
                 "scales must be positive"
             )
         # Persistent buffers save the exact feature transform in state_dict.
-        self.register_buffer(
-            "input_center", torch.tensor(center, dtype=torch.float32)
-        )
-        self.register_buffer(
-            "input_scale", torch.tensor(scale, dtype=torch.float32)
-        )
+        self.register_buffer("input_center", torch.tensor(center, dtype=torch.float32))
+        self.register_buffer("input_scale", torch.tensor(scale, dtype=torch.float32))
         layers: list[nn.Module] = []
         input_size = 3
         for _ in range(8):
@@ -90,12 +86,8 @@ class PINN_SHAPE(nn.Module):
                 "input_center/input_scale must have length three; "
                 "scales must be positive"
             )
-        self.register_buffer(
-            "input_center", torch.tensor(center, dtype=torch.float32)
-        )
-        self.register_buffer(
-            "input_scale", torch.tensor(scale, dtype=torch.float32)
-        )
+        self.register_buffer("input_center", torch.tensor(center, dtype=torch.float32))
+        self.register_buffer("input_scale", torch.tensor(scale, dtype=torch.float32))
         self.encoder = nn.Sequential(
             nn.Conv2d(1, 4, 5, 4, 2),
             nn.Tanh(),
@@ -183,7 +175,9 @@ class Simulation:
                 f"got {self.p.shape}"
             )
         if self.mask.shape != GRID_SHAPE:
-            raise ValueError(f"mask must have shape {GRID_SHAPE}; got {self.mask.shape}")
+            raise ValueError(
+                f"mask must have shape {GRID_SHAPE}; got {self.mask.shape}"
+            )
         if shape is not None and shape.shape != GRID_SHAPE:
             raise ValueError(
                 f"{geometry} must have shape {GRID_SHAPE}; got {shape.shape}"
@@ -297,9 +291,7 @@ def physics_kwargs(
     reynolds = float(simulation.meta["Re"])
     return {
         "lambda1": torch.ones((), dtype=torch.float32, device=device),
-        "lambda2": torch.tensor(
-            1.0 / reynolds, dtype=torch.float32, device=device
-        ),
+        "lambda2": torch.tensor(1.0 / reynolds, dtype=torch.float32, device=device),
     }
 
 
@@ -312,10 +304,7 @@ def physics_log(
             for s in simulations
         )
         return f"lambda1 1.000000e+00 (fixed)  lambda2 1/Re ({coefficients})"
-    return (
-        f"lambda1 {model.lambda1.item():.6e}  "
-        f"lambda2 {model.lambda2.item():.6e}"
-    )
+    return f"lambda1 {model.lambda1.item():.6e}  lambda2 {model.lambda2.item():.6e}"
 
 
 def masked_mse(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
