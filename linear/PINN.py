@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from definitions import (
+    Batch,
     PINN,
     Simulation,
     configure_physics,
@@ -54,17 +55,14 @@ def residuals(
 def loss_breakdown(
     model: PINN,
     simulation: Simulation,
-    n_points: int,
-    rng: np.random.Generator,
+    batch: Batch,
     *,
     lambda1: torch.Tensor | None = None,
     lambda2: torch.Tensor | None = None,
 ) -> LossBreakdown:
-    """Return each independent loss term for logging and diagnostics."""
-    coords, target_u, target_p, fluid = simulation.sample(n_points, rng)
-    u, v, pressure, f, g = residuals(
-        model, coords, lambda1=lambda1, lambda2=lambda2
-    )
+    """Return each independent loss term for an already sampled batch."""
+    coords, target_u, target_p, fluid = batch
+    u, v, pressure, f, g = residuals(model, coords, lambda1=lambda1, lambda2=lambda2)
     velocity = torch.cat([u, v], dim=1)
     # Pressure is already dynamic p*, so its MSE needs no experimental weight.
     return LossBreakdown(
@@ -79,15 +77,14 @@ def loss_breakdown(
 def loss_fn(
     model: PINN,
     simulation: Simulation,
-    n_points: int,
-    rng: np.random.Generator,
+    batch: Batch,
     *,
     lambda1: torch.Tensor | None = None,
     lambda2: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Return the total loss (kept for callers of the original API)."""
+    """Return the total loss for an already sampled batch."""
     return loss_breakdown(
-        model, simulation, n_points, rng, lambda1=lambda1, lambda2=lambda2
+        model, simulation, batch, lambda1=lambda1, lambda2=lambda2
     ).total
 
 
@@ -100,6 +97,12 @@ def main() -> None:
         default=Path("../data/train/circle_Re100/data.npz"),
     )
     parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument(
+        "--lbfgs",
+        type=int,
+        default=0,
+        help="L-BFGS iterations after Adam (default: disabled)",
+    )
     parser.add_argument("--points", type=int, default=1024, help="points per step")
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--log-every", type=int, default=100)
@@ -134,6 +137,7 @@ def main() -> None:
     training = {
         "data": str(args.data),
         "steps": args.steps,
+        "lbfgs_steps": args.lbfgs,
         "units": "consistent",
         "time_convention": "convective_since_first_snapshot",
         "coordinate_convention": (
@@ -146,9 +150,19 @@ def main() -> None:
         "physics_mode": physics_mode,
     }
     physics = physics_kwargs(training, simulation, device)
-    optimizer = torch.optim.Adam(
-        (parameter for parameter in model.parameters() if parameter.requires_grad),
-        lr=args.lr,
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    adam_optimizer = torch.optim.Adam(parameters, lr=args.lr)
+    lbfgs_optimizer = (
+        torch.optim.LBFGS(
+            parameters,
+            max_iter=args.lbfgs,
+            history_size=50,
+            tolerance_grad=1e-8,
+            tolerance_change=1e-12,
+            line_search_fn="strong_wolfe",
+        )
+        if args.lbfgs > 0
+        else None
     )
     print(
         f"pressure scale {simulation.p_scale:.6g}  physics {physics_mode}",
@@ -156,10 +170,9 @@ def main() -> None:
     )
 
     for step in range(args.steps):
-        optimizer.zero_grad()
-        breakdown = loss_breakdown(
-            model, simulation, args.points, rng, **physics
-        )
+        adam_optimizer.zero_grad()
+        batch = simulation.sample(args.points, rng)
+        breakdown = loss_breakdown(model, simulation, batch, **physics)
         loss = breakdown.total
         loss.backward()
         if step % args.log_every == 0:
@@ -168,7 +181,30 @@ def main() -> None:
                 f"{physics_log(model, physics_mode, [simulation])}",
                 flush=True,
             )
-        optimizer.step()
+        adam_optimizer.step()
+
+    if lbfgs_optimizer is not None:
+        # L-BFGS may evaluate the closure several times per iteration. Sample
+        # once so every evaluation optimizes exactly the same batch.
+        lbfgs_batch = simulation.sample(args.points, rng)
+        closure_count = 0
+
+        def closure() -> torch.Tensor:
+            nonlocal closure_count
+            lbfgs_optimizer.zero_grad()
+            breakdown = loss_breakdown(model, simulation, lbfgs_batch, **physics)
+            loss = breakdown.total
+            loss.backward()
+            if closure_count % args.log_every == 0:
+                print(
+                    f"lbfgs closure {closure_count:6d}  {breakdown.format()}  "
+                    f"{physics_log(model, physics_mode, [simulation])}",
+                    flush=True,
+                )
+            closure_count += 1
+            return loss
+
+        lbfgs_optimizer.step(closure)
 
     torch.save(
         {

@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from definitions import (
+    Batch,
     PINN_SHAPE,
     Simulation,
     configure_physics,
@@ -55,14 +56,13 @@ def residuals(
 def loss_breakdown(
     model: PINN_SHAPE,
     simulation: Simulation,
-    n_points: int,
-    rng: np.random.Generator,
+    batch: Batch,
     *,
     lambda1: torch.Tensor | None = None,
     lambda2: torch.Tensor | None = None,
 ) -> LossBreakdown:
-    """Return each independent loss term for logging and diagnostics."""
-    coords, target_u, target_p, fluid = simulation.sample(n_points, rng)
+    """Return each independent loss term for an already sampled batch."""
+    coords, target_u, target_p, fluid = batch
     if simulation.geometry is None:
         raise ValueError("shape training requires a geometry array")
     latent = model.encode(simulation.geometry)
@@ -83,15 +83,14 @@ def loss_breakdown(
 def loss_fn(
     model: PINN_SHAPE,
     simulation: Simulation,
-    n_points: int,
-    rng: np.random.Generator,
+    batch: Batch,
     *,
     lambda1: torch.Tensor | None = None,
     lambda2: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Return the total loss (kept for callers of the original API)."""
+    """Return the total loss for an already sampled batch."""
     return loss_breakdown(
-        model, simulation, n_points, rng, lambda1=lambda1, lambda2=lambda2
+        model, simulation, batch, lambda1=lambda1, lambda2=lambda2
     ).total
 
 
@@ -105,6 +104,12 @@ def main() -> None:
     )
     parser.add_argument("--geometry", choices=["mask", "sdf"], default="sdf")
     parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument(
+        "--lbfgs",
+        type=int,
+        default=0,
+        help="L-BFGS iterations after Adam (default: disabled)",
+    )
     parser.add_argument(
         "--points", type=int, default=1024, help="points per file and step"
     )
@@ -144,6 +149,7 @@ def main() -> None:
     training = {
         "data": [str(path) for path in args.data],
         "steps": args.steps,
+        "lbfgs_steps": args.lbfgs,
         "units": "consistent",
         "time_convention": "convective_since_first_snapshot",
         "coordinate_convention": (
@@ -158,9 +164,19 @@ def main() -> None:
     physics = [
         physics_kwargs(training, simulation, device) for simulation in simulations
     ]
-    optimizer = torch.optim.Adam(
-        (parameter for parameter in model.parameters() if parameter.requires_grad),
-        lr=args.lr,
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    adam_optimizer = torch.optim.Adam(parameters, lr=args.lr)
+    lbfgs_optimizer = (
+        torch.optim.LBFGS(
+            parameters,
+            max_iter=args.lbfgs,
+            history_size=50,
+            tolerance_grad=1e-8,
+            tolerance_change=1e-12,
+            line_search_fn="strong_wolfe",
+        )
+        if args.lbfgs > 0
+        else None
     )
     print(
         f"physics {physics_mode}  "
@@ -169,11 +185,14 @@ def main() -> None:
     )
 
     for step in range(args.steps):
-        optimizer.zero_grad()
+        adam_optimizer.zero_grad()
         breakdown = LossBreakdown.mean(
             [
                 loss_breakdown(
-                    model, simulation, args.points, rng, **simulation_physics
+                    model,
+                    simulation,
+                    simulation.sample(args.points, rng),
+                    **simulation_physics,
                 )
                 for simulation, simulation_physics in zip(simulations, physics)
             ]
@@ -186,7 +205,38 @@ def main() -> None:
                 f"{physics_log(model, physics_mode, simulations)}",
                 flush=True,
             )
-        optimizer.step()
+        adam_optimizer.step()
+
+    if lbfgs_optimizer is not None:
+        # Keep one batch per simulation fixed across all L-BFGS closures.
+        lbfgs_batches = [simulation.sample(args.points, rng) for simulation in simulations]
+        closure_count = 0
+
+        def closure() -> torch.Tensor:
+            nonlocal closure_count
+            lbfgs_optimizer.zero_grad()
+            breakdown = LossBreakdown.mean(
+                [
+                    loss_breakdown(
+                        model, simulation, batch, **simulation_physics
+                    )
+                    for simulation, batch, simulation_physics in zip(
+                        simulations, lbfgs_batches, physics
+                    )
+                ]
+            )
+            loss = breakdown.total
+            loss.backward()
+            if closure_count % args.log_every == 0:
+                print(
+                    f"lbfgs closure {closure_count:6d}  {breakdown.format()}  "
+                    f"{physics_log(model, physics_mode, simulations)}",
+                    flush=True,
+                )
+            closure_count += 1
+            return loss
+
+        lbfgs_optimizer.step(closure)
 
     torch.save(
         {
