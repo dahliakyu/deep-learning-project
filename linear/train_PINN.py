@@ -1,7 +1,7 @@
 """Train the baseline PINN from a simulation ``data.npz`` file.
 
 Example:
-    python PINN.py ../data/train/circle_Re100/data.npz --steps 2000
+    python train_PINN.py ../data/train/circle_Re100/data.npz --steps 2000
 
 Training uses consistent PDE units and saves baseline_consistent.pt by default.
 Use --learn-lambda to train inverse physics coefficients from their physical values.
@@ -13,79 +13,15 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
 from definitions import (
-    Batch,
     PINN,
     Simulation,
     configure_physics,
-    grad,
-    make_input_normalization,
-    masked_mse,
     physics_kwargs,
     physics_log,
 )
-from losses import LossBreakdown
-
-
-def residuals(
-    model: PINN,
-    coords: torch.Tensor,
-    *,
-    lambda1: torch.Tensor | None = None,
-    lambda2: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return predictions and the two Navier--Stokes residuals."""
-    coords = coords.detach().requires_grad_(True)
-    u, v, pressure = model(coords)
-    dp = grad(pressure, coords)
-    lambda1 = model.lambda1 if lambda1 is None else lambda1
-    lambda2 = model.lambda2 if lambda2 is None else lambda2
-    residual_values: list[torch.Tensor] = []
-    for velocity, dp_component in ((u, dp[:, 0:1]), (v, dp[:, 1:2])):
-        dvelocity = grad(velocity, coords)
-        wx, wy, wt = (dvelocity[:, i : i + 1] for i in range(3))
-        laplacian = grad(wx, coords)[:, 0:1] + grad(wy, coords)[:, 1:2]
-        residual_values.append(
-            wt + lambda1 * (u * wx + v * wy) + dp_component - lambda2 * laplacian
-        )
-    return u, v, pressure, *residual_values
-
-
-def loss_breakdown(
-    model: PINN,
-    simulation: Simulation,
-    batch: Batch,
-    *,
-    lambda1: torch.Tensor | None = None,
-    lambda2: torch.Tensor | None = None,
-) -> LossBreakdown:
-    """Return each independent loss term for an already sampled batch."""
-    coords, target_u, target_p, fluid = batch
-    u, v, pressure, f, g = residuals(model, coords, lambda1=lambda1, lambda2=lambda2)
-    velocity = torch.cat([u, v], dim=1)
-    # Pressure is already dynamic p*, so its MSE needs no experimental weight.
-    return LossBreakdown(
-        velocity_data=masked_mse(velocity - target_u, fluid),
-        pressure_data=masked_mse(pressure - target_p, fluid),
-        no_slip=masked_mse(velocity, ~fluid),  # no slip inside the object
-        physics_x=masked_mse(f, fluid),
-        physics_y=masked_mse(g, fluid),
-    )
-
-
-def loss_fn(
-    model: PINN,
-    simulation: Simulation,
-    batch: Batch,
-    *,
-    lambda1: torch.Tensor | None = None,
-    lambda2: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Return the total loss for an already sampled batch."""
-    return loss_breakdown(
-        model, simulation, batch, lambda1=lambda1, lambda2=lambda2
-    ).total
+from losses import loss_breakdown
+from simulation import make_input_normalization
 
 
 def main() -> None:
@@ -150,7 +86,9 @@ def main() -> None:
         "physics_mode": physics_mode,
     }
     physics = physics_kwargs(training, simulation, device)
-    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    parameters = [
+        parameter for parameter in model.parameters() if parameter.requires_grad
+    ]
     adam_optimizer = torch.optim.Adam(parameters, lr=args.lr)
     lbfgs_optimizer = (
         torch.optim.LBFGS(
@@ -172,7 +110,7 @@ def main() -> None:
     for step in range(args.steps):
         adam_optimizer.zero_grad()
         batch = simulation.sample(args.points, rng)
-        breakdown = loss_breakdown(model, simulation, batch, **physics)
+        breakdown = loss_breakdown(model, batch, **physics)
         loss = breakdown.total
         loss.backward()
         if step % args.log_every == 0:
@@ -192,7 +130,7 @@ def main() -> None:
         def closure() -> torch.Tensor:
             nonlocal closure_count
             lbfgs_optimizer.zero_grad()
-            breakdown = loss_breakdown(model, simulation, lbfgs_batch, **physics)
+            breakdown = loss_breakdown(model, lbfgs_batch, **physics)
             loss = breakdown.total
             loss.backward()
             if closure_count % args.log_every == 0:

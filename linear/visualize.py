@@ -30,21 +30,21 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib import animation
 import numpy as np
 import torch
-
 from definitions import (
+    PINN,
+    PINN_SHAPE,
+    load_with_metadata,
+)
+from matplotlib import animation
+from simulation import (
     GRID_SHAPE,
     NX,
     NY,
-    PINN,
-    PINN_SHAPE,
     WAKE_X,
     WAKE_Y,
-    load_with_metadata,
 )
-
 
 T_C_PHYSICAL = 1.0  # seconds per convective time unit
 
@@ -176,9 +176,7 @@ def visualize_model(
         axes[3].set_title("Streamlines")
         axes[3].set_xlabel("x (pixels)")
         axes[3].set_ylabel("y (pixels)")
-        fig.suptitle(
-            f"{region} region | t = {evaluation_times_seconds[index]:.2f} s"
-        )
+        fig.suptitle(f"{region} region | t = {evaluation_times_seconds[index]:.2f} s")
         print(f"Rendered frame {index}/{len(evaluation_times_seconds)}")
         return pressure_field, u_x, u_y
 
