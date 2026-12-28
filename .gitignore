@@ -1,0 +1,5 @@
+simulator/data/
+__pycache__/
+*.npz
+*.npy
+.ipynb_checkpoints/
