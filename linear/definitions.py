@@ -90,9 +90,9 @@ class PINN_SHAPE(nn.Module):
         )
         layers: list[nn.Module] = []
         input_size = 3 + latent_size
-        for _ in range(8):
-            layers.extend([nn.Linear(input_size, 20), nn.Tanh()])
-            input_size = 20
+        for _ in range(10):
+            layers.extend([nn.Linear(input_size, 30), nn.Tanh()])
+            input_size = 30
         layers.append(nn.Linear(input_size, 2))  # stream function and pressure
         self.net = nn.Sequential(*layers)
         self.lambda1 = nn.Parameter(torch.zeros(()))

@@ -10,7 +10,6 @@ Fixed physics uses each simulation's Re; --learn-lambda requires one shared Re.
 import argparse
 from pathlib import Path
 
-import numpy as np
 import torch
 from definitions import (
     PINN_SHAPE,
@@ -19,7 +18,12 @@ from definitions import (
     physics_log,
 )
 from losses import LossBreakdown, loss_breakdown
-from simulation import Simulation, make_input_normalization
+from simulation import (
+    Batch,
+    Simulation,
+    make_input_normalization,
+    sample_combined,
+)
 
 
 def main() -> None:
@@ -61,7 +65,7 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)
-    rng = np.random.default_rng(args.seed)
+    rng = torch.Generator(device=device).manual_seed(args.seed)
     simulations = [
         Simulation(path, device, args.geometry, rho0=args.rho0) for path in args.data
     ]
@@ -93,6 +97,30 @@ def main() -> None:
     physics = [
         physics_kwargs(training, simulation, device) for simulation in simulations
     ]
+    geometry = torch.cat(
+        [simulation.geometry for simulation in simulations], dim=0
+    )
+    combined_physics = {}
+    if physics and physics[0]:
+        combined_physics = {
+            name: torch.stack([item[name] for item in physics])
+            .repeat_interleave(args.points)
+            .unsqueeze(1)
+            for name in ("lambda1", "lambda2")
+        }
+
+    def evaluate(batch: Batch, simulation_index: torch.Tensor) -> LossBreakdown:
+        # Encode all geometries together and evaluate all points in one forward.
+        latent = model.encode(geometry).repeat_interleave(args.points, dim=0)
+        return loss_breakdown(
+            model,
+            batch,
+            latent=latent,
+            simulation_index=simulation_index,
+            num_simulations=len(simulations),
+            **combined_physics,
+        )
+
     parameters = [
         parameter for parameter in model.parameters() if parameter.requires_grad
     ]
@@ -117,17 +145,8 @@ def main() -> None:
 
     for step in range(args.steps):
         adam_optimizer.zero_grad()
-        breakdown = LossBreakdown.mean(
-            [
-                loss_breakdown(
-                    model,
-                    simulation.sample(args.points, rng),
-                    latent=model.encode(simulation.geometry),
-                    **simulation_physics,
-                )
-                for simulation, simulation_physics in zip(simulations, physics)
-            ]
-        )
+        batch, simulation_index = sample_combined(simulations, args.points, rng)
+        breakdown = evaluate(batch, simulation_index)
         loss = breakdown.total
         loss.backward()
         if step % args.log_every == 0:
@@ -139,28 +158,16 @@ def main() -> None:
         adam_optimizer.step()
 
     if lbfgs_optimizer is not None:
-        # Keep one batch per simulation fixed across all L-BFGS closures.
-        lbfgs_batches = [
-            simulation.sample(args.points, rng) for simulation in simulations
-        ]
+        # Keep the combined batch fixed across all L-BFGS closures.
+        lbfgs_batch, lbfgs_simulation_index = sample_combined(
+            simulations, args.points, rng
+        )
         closure_count = 0
 
         def closure() -> torch.Tensor:
             nonlocal closure_count
             lbfgs_optimizer.zero_grad()
-            breakdown = LossBreakdown.mean(
-                [
-                    loss_breakdown(
-                        model,
-                        batch,
-                        latent=model.encode(simulation.geometry),
-                        **simulation_physics,
-                    )
-                    for simulation, batch, simulation_physics in zip(
-                        simulations, lbfgs_batches, physics
-                    )
-                ]
-            )
+            breakdown = evaluate(lbfgs_batch, lbfgs_simulation_index)
             loss = breakdown.total
             loss.backward()
             if closure_count % args.log_every == 0:

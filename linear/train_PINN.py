@@ -11,7 +11,6 @@ Old checkpoint formats are not supported.
 import argparse
 from pathlib import Path
 
-import numpy as np
 import torch
 from definitions import (
     PINN,
@@ -60,7 +59,7 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)
-    rng = np.random.default_rng(args.seed)
+    rng = torch.Generator(device=device).manual_seed(args.seed)
     simulation = Simulation(args.data, device, rho0=args.rho0)
     normalization = make_input_normalization(
         [simulation], enabled=not args.no_input_normalization

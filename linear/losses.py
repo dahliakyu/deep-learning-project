@@ -65,11 +65,44 @@ class LossBreakdown:
         )
 
 
-def masked_mse(values: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-    # A random batch can contain no solid points; an empty mean would be NaN.
-    if not mask.any():
-        return values[:0].sum()
-    return values[mask].square().mean()
+def masked_mse(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    group_index: torch.Tensor | None = None,
+    num_groups: int | None = None,
+) -> torch.Tensor:
+    """Masked MSE without data-dependent host transfers or boolean indexing.
+
+    If ``group_index`` is supplied, return the unweighted mean of the per-group
+    MSEs. Empty masks/groups contribute zero instead of producing NaN.
+    """
+    if (group_index is None) != (num_groups is None):
+        raise ValueError("group_index and num_groups must be supplied together")
+    if values.ndim == 0:
+        raise ValueError("values must have a batch dimension")
+
+    flat_values = (
+        values.flatten(start_dim=1) if values.ndim > 1 else values.unsqueeze(1)
+    )
+    weights = mask.to(dtype=values.dtype).reshape(values.shape[0], 1)
+    weighted_squares = flat_values.square() * weights
+    values_per_point = flat_values.shape[1]
+
+    if group_index is None:
+        count = weights.sum() * values_per_point
+        return weighted_squares.sum() / count.clamp_min(1)
+
+    if num_groups <= 0:
+        raise ValueError("num_groups must be positive")
+    sums = flat_values.new_zeros((num_groups, values_per_point)).index_add(
+        0, group_index, weighted_squares
+    )
+    counts = weights.new_zeros((num_groups,)).index_add(
+        0, group_index, weights[:, 0]
+    )
+    per_group = sums.sum(dim=1) / (counts * values_per_point).clamp_min(1)
+    return per_group.mean()
 
 
 def loss_fn(
@@ -123,18 +156,33 @@ def loss_breakdown(
     latent: torch.Tensor | None = None,
     lambda1: torch.Tensor | None = None,
     lambda2: torch.Tensor | None = None,
+    simulation_index: torch.Tensor | None = None,
+    num_simulations: int | None = None,
 ) -> LossBreakdown:
-    """Return each independent loss term for an already sampled batch."""
+    """Return loss terms for a batch, optionally averaged per simulation.
+
+    ``simulation_index`` contains one group index per point. Supplying it keeps
+    the combined forward pass while preserving the old equal weight per file.
+    """
+    if (simulation_index is None) != (num_simulations is None):
+        raise ValueError(
+            "simulation_index and num_simulations must be supplied together"
+        )
     coords, target_u, target_p, fluid = batch
     u, v, pressure, f, g = residuals(
         model, coords, latent=latent, lambda1=lambda1, lambda2=lambda2
     )
     velocity = torch.cat([u, v], dim=1)
     # Pressure is already dynamic p*, so its MSE needs no experimental weight.
+    group_args = {
+        "group_index": simulation_index,
+        "num_groups": num_simulations,
+    }
     return LossBreakdown(
-        velocity_data=masked_mse(velocity - target_u, fluid),
-        pressure_data=masked_mse(pressure - target_p, fluid),
-        no_slip=masked_mse(velocity, ~fluid),  # no slip inside the object
-        physics_x=masked_mse(f, fluid),
-        physics_y=masked_mse(g, fluid),
+        velocity_data=masked_mse(velocity - target_u, fluid, **group_args),
+        pressure_data=masked_mse(pressure - target_p, fluid, **group_args),
+        # No slip inside the object.
+        no_slip=masked_mse(velocity, ~fluid, **group_args),
+        physics_x=masked_mse(f, fluid, **group_args),
+        physics_y=masked_mse(g, fluid, **group_args),
     )

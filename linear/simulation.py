@@ -18,7 +18,12 @@ Batch = tuple[torch.Tensor, ...]
 
 
 class Simulation:
-    """NPZ data in consistent physical coordinate units."""
+    """NPZ data in consistent physical coordinate units.
+
+    Full arrays remain as NumPy arrays for evaluation. All arrays needed by
+    ``sample`` are cached as device tensors, restricted to the training wake to
+    keep GPU memory use small.
+    """
 
     u: np.ndarray
     p: np.ndarray
@@ -101,18 +106,66 @@ class Simulation:
             * (float(meta["U0"]) / float(meta["D"]))
         ).astype(np.float32)
 
-    def sample(self, n: int, rng: np.random.Generator) -> Batch:
-        ti = rng.integers(self.nt, size=n)
-        yi = rng.integers(WAKE_Y.start, WAKE_Y.stop, size=n)
-        xi = rng.integers(WAKE_X.start, WAKE_X.stop, size=n)
-        coords = np.stack([self.x[xi], self.y[yi], self.t[ti]], axis=1)
-        velocity = np.stack([self.u[ti, 0, yi, xi], self.u[ti, 1, yi, xi]], axis=1)
-        pressure = self.p[ti, yi, xi, None]
-        fluid = ~self.mask[yi, xi]
-        return tuple(
-            torch.from_numpy(a).to(self.device)
-            for a in (coords, velocity, pressure, fluid)
+        # Sampling only touches this near-wake rectangle. Caching just this
+        # region uses about 29 MiB per 502-snapshot simulation on a GPU, rather
+        # than roughly 230 MiB for the full velocity and pressure arrays.
+        self._train_u = torch.from_numpy(
+            self.u[:, :, WAKE_Y, WAKE_X]
+        ).to(device)
+        self._train_p = torch.from_numpy(self.p[:, WAKE_Y, WAKE_X]).to(device)
+        self._train_mask = torch.from_numpy(self.mask[WAKE_Y, WAKE_X]).to(device)
+        self._x = torch.from_numpy(self.x[WAKE_X]).to(device)
+        self._y = torch.from_numpy(self.y[WAKE_Y]).to(device)
+        self._t = torch.from_numpy(self.t).to(device)
+
+    def sample(
+        self, n: int, rng: torch.Generator | None = None
+    ) -> Batch:
+        """Sample a batch entirely with PyTorch operations on ``self.device``."""
+        ti = torch.randint(self.nt, (n,), device=self.device, generator=rng)
+        yi = torch.randint(
+            WAKE_Y.stop - WAKE_Y.start,
+            (n,),
+            device=self.device,
+            generator=rng,
         )
+        xi = torch.randint(
+            WAKE_X.stop - WAKE_X.start,
+            (n,),
+            device=self.device,
+            generator=rng,
+        )
+        coords = torch.stack([self._x[xi], self._y[yi], self._t[ti]], dim=1)
+        velocity = torch.stack(
+            [
+                self._train_u[ti, 0, yi, xi],
+                self._train_u[ti, 1, yi, xi],
+            ],
+            dim=1,
+        )
+        pressure = self._train_p[ti, yi, xi].unsqueeze(1)
+        fluid = ~self._train_mask[yi, xi]
+        return coords, velocity, pressure, fluid
+
+
+def sample_combined(
+    simulations: Sequence[Simulation],
+    n: int,
+    rng: torch.Generator | None = None,
+) -> tuple[Batch, torch.Tensor]:
+    """Sample ``n`` points per simulation and concatenate into one batch.
+
+    The returned index tensor identifies the source simulation of each point,
+    allowing one model forward pass without changing per-simulation weighting.
+    """
+    if not simulations:
+        raise ValueError("At least one simulation is required")
+    batches = [simulation.sample(n, rng) for simulation in simulations]
+    batch = tuple(torch.cat(tensors, dim=0) for tensors in zip(*batches))
+    simulation_index = torch.arange(
+        len(simulations), device=simulations[0].device
+    ).repeat_interleave(n)
+    return batch, simulation_index
 
 
 def make_input_normalization(
